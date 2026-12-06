@@ -1,0 +1,9 @@
+streamlit
+pandas
+pymongo
+python-dotenv
+qrcode[pil]
+opencv-python-headless
+numpy
+Pillow
+reportlab
