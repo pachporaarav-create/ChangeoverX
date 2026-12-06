@@ -46,8 +46,8 @@ st.set_page_config(
 
 apply_theme()
 
-APP_USERNAME = os.getenv("APP_USERNAME", "")
-APP_PASSWORD = os.getenv("APP_PASSWORD", "")
+APP_USERNAME = os.getenv("APP_USERNAME") or "admin"
+APP_PASSWORD = os.getenv("APP_PASSWORD") or "changeoverx123"
 APP_ROLE = os.getenv("APP_ROLE", "Administrator")
 
 SUPERVISOR_USERNAME = os.getenv("SUPERVISOR_USERNAME", "")
