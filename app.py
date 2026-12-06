@@ -5,24 +5,7 @@ import hmac
 from datetime import datetime, timezone
 
 import streamlit as st
-import pandas as pd
-import qrcode
-import cv2
-import numpy as np
-
-from PIL import Image
 from dotenv import load_dotenv
-
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.platypus import (
-    SimpleDocTemplate,
-    Paragraph,
-    Spacer,
-    Table,
-    TableStyle,
-)
 
 from database.mongodb import get_database
 from database.records import save_setup_record, approve_setup_record
@@ -119,11 +102,11 @@ DEFAULTS = {
     "page": "Dashboard",
     "selected_machine": None,
     "selected_job": None,
-    "checklist_state": {},
     "last_record_id": None,
     "last_setup_data": None,
     "last_approval": None,
     "supervisor_authenticated": False,
+    "qr_visible": False,
 }
 
 for key, value in DEFAULTS.items():
@@ -135,7 +118,21 @@ def navigate(page):
     st.session_state.page = page
 
 
+def clear_dashboard_cache():
+    """Refresh cached database information after a write."""
+    get_database_stats.clear()
+    get_recent_records.clear()
+
+
+# ==================================================
+# CACHED ASSETS
+# ==================================================
+
+@st.cache_data(show_spinner=False)
 def mascot_image():
+    """Load and cache the mascot image bytes."""
+    from PIL import Image
+
     path = os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
         "assets",
@@ -146,25 +143,36 @@ def mascot_image():
         return None
 
     try:
-        with Image.open(path) as image:
+        with open(path, "rb") as file:
+            image_bytes = file.read()
+
+        with Image.open(io.BytesIO(image_bytes)) as image:
             image.verify()
 
-        with Image.open(path) as image:
-            return image.convert("RGBA")
+        return image_bytes
 
     except Exception:
         return None
 
 
+# ==================================================
+# DATABASE PERFORMANCE
+# ==================================================
+
+@st.cache_data(ttl=15, show_spinner=False)
 def get_database_stats():
+    """Cache dashboard statistics for 15 seconds."""
+
     try:
         db = get_database()
 
         setup_count = db["setup_records"].count_documents({})
         verification_count = db["verification_logs"].count_documents({})
+
         pending_count = db["setup_records"].count_documents({
             "status": {"$ne": "approved_by_supervisor"}
         })
+
         approved_count = db["setup_records"].count_documents({
             "status": "approved_by_supervisor"
         })
@@ -193,27 +201,45 @@ def get_database_stats():
         }
 
 
+@st.cache_data(ttl=15, show_spinner=False)
 def get_recent_records(limit=10):
+    """Load only the required fields from recent setup records."""
+
+    import pandas as pd
+
     try:
         db = get_database()
 
         records = list(
             db["setup_records"]
-            .find({}, {"_id": 0})
+            .find(
+                {},
+                {
+                    "_id": 0,
+                    "machine": 1,
+                    "current_job": 1,
+                    "next_job": 1,
+                    "status": 1,
+                    "created_at": 1,
+                },
+            )
             .sort("created_at", -1)
             .limit(limit)
         )
 
-        if records:
-            return pd.DataFrame(records)
+        return pd.DataFrame(records)
 
     except Exception:
-        pass
+        return pd.DataFrame()
 
-    return pd.DataFrame()
 
+# ==================================================
+# QR CODE
+# ==================================================
 
 def create_qr(tool_id):
+    import qrcode
+
     qr = qrcode.QRCode(
         version=1,
         box_size=9,
@@ -236,6 +262,9 @@ def create_qr(tool_id):
 
 
 def read_qr(uploaded_file):
+    import cv2
+    import numpy as np
+
     try:
         data = np.frombuffer(
             uploaded_file.getvalue(),
@@ -256,7 +285,22 @@ def read_qr(uploaded_file):
         return None
 
 
+# ==================================================
+# PDF REPORT
+# ==================================================
+
 def create_pdf(data):
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import (
+        SimpleDocTemplate,
+        Paragraph,
+        Spacer,
+        Table,
+        TableStyle,
+    )
+
     output = io.BytesIO()
 
     document = SimpleDocTemplate(
@@ -356,7 +400,7 @@ def login_page():
     left, right = st.columns([1.1, 1])
 
     with left:
-        if mascot is not None:
+        if mascot:
             st.image(mascot, width=300)
 
         st.markdown("### Work smarter. Stay organized.")
@@ -389,13 +433,7 @@ def login_page():
             type="primary",
             use_container_width=True,
         ):
-            if not APP_USERNAME or not APP_PASSWORD:
-                st.error(
-                    "Login is not configured. Add APP_USERNAME and "
-                    "APP_PASSWORD to your .env file."
-                )
-
-            elif (
+            if (
                 hmac.compare_digest(username, APP_USERNAME)
                 and hmac.compare_digest(password, APP_PASSWORD)
             ):
@@ -403,7 +441,6 @@ def login_page():
                 st.session_state.username = username
                 st.session_state.role = APP_ROLE
                 st.session_state.page = "Dashboard"
-
                 st.rerun()
 
             else:
@@ -427,7 +464,6 @@ def render_sidebar():
         sidebar_navigation()
 
         st.divider()
-
         st.caption("MAIN MENU")
 
         pages = [
@@ -450,7 +486,6 @@ def render_sidebar():
                 st.rerun()
 
         st.divider()
-
         st.caption("PREFERENCES")
 
         if st.button("⚙   Settings", use_container_width=True):
@@ -509,10 +544,9 @@ def dashboard_page():
     )
 
     stats = get_database_stats()
-
     mascot = mascot_image()
 
-    if mascot is not None:
+    if mascot:
         col1, col2 = st.columns([3, 1])
 
         with col1:
@@ -559,26 +593,17 @@ def dashboard_page():
     a, b, c = st.columns(3)
 
     with a:
-        if st.button(
-            "＋ New Changeover",
-            use_container_width=True,
-        ):
+        if st.button("＋ New Changeover", use_container_width=True):
             navigate("Changeovers")
             st.rerun()
 
     with b:
-        if st.button(
-            "⌕ Verify a Tool",
-            use_container_width=True,
-        ):
+        if st.button("⌕ Verify a Tool", use_container_width=True):
             navigate("Verification")
             st.rerun()
 
     with c:
-        if st.button(
-            "▧ View Reports",
-            use_container_width=True,
-        ):
+        if st.button("▧ View Reports", use_container_width=True):
             navigate("Reports")
             st.rerun()
 
@@ -587,24 +612,11 @@ def dashboard_page():
     records = get_recent_records()
 
     if not records.empty:
-        display_columns = [
-            column for column in [
-                "machine",
-                "current_job",
-                "next_job",
-                "status",
-                "created_at",
-            ]
-            if column in records.columns
-        ]
-
-        if display_columns:
-            st.dataframe(
-                records[display_columns],
-                use_container_width=True,
-                hide_index=True,
-            )
-
+        st.dataframe(
+            records,
+            use_container_width=True,
+            hide_index=True,
+        )
     else:
         st.info(
             "No setup records yet. Create your first changeover to see activity here."
@@ -657,16 +669,19 @@ def changeovers_page():
         "Prepare the next job and complete the demonstration checklist.",
     )
 
+    machine_names = list(MACHINES.keys())
+
+    selected = st.session_state.selected_machine
+    default_index = (
+        machine_names.index(selected)
+        if selected in MACHINES
+        else 0
+    )
+
     machine = st.selectbox(
         "Choose a machine",
-        list(MACHINES.keys()),
-        index=(
-            list(MACHINES.keys()).index(
-                st.session_state.selected_machine
-            )
-            if st.session_state.selected_machine in MACHINES
-            else 0
-        ),
+        machine_names,
+        index=default_index,
     )
 
     data = MACHINES[machine]
@@ -712,14 +727,10 @@ def changeovers_page():
     )
 
     st.divider()
-
     st.markdown("### Required tool identification")
     st.code(data["next_tool"])
 
-    if st.button(
-        "Generate tool QR code",
-        use_container_width=True,
-    ):
+    if st.button("Generate tool QR code", use_container_width=True):
         st.session_state.qr_visible = True
 
     if st.session_state.get("qr_visible", False):
@@ -768,6 +779,8 @@ def changeovers_page():
                         timezone.utc
                     ).strftime("%Y-%m-%d %H:%M UTC"),
                 }
+
+                clear_dashboard_cache()
 
                 st.success("Your setup record has been saved.")
                 st.info("Supervisor approval is still required.")
@@ -852,6 +865,8 @@ def verification_page():
             )
 
             if success:
+                clear_dashboard_cache()
+
                 if expected.casefold() == entered.casefold():
                     st.success("The entered ID matches the expected ID.")
                 else:
@@ -905,7 +920,7 @@ def approvals_page():
 
     if st.button("Authenticate supervisor"):
         if not SUPERVISOR_USERNAME or not SUPERVISOR_PASSWORD:
-            st.error("Configure supervisor credentials in your .env file.")
+            st.error("Configure supervisor credentials in your app settings.")
 
         elif (
             hmac.compare_digest(username, SUPERVISOR_USERNAME)
@@ -939,6 +954,7 @@ def approvals_page():
 
                 if success:
                     st.session_state.last_approval = True
+                    clear_dashboard_cache()
                     st.success("Supervisor approval recorded.")
 
                 else:
@@ -984,23 +1000,11 @@ def analytics_page():
     st.markdown("### Recent setup records")
 
     if not records.empty:
-        columns = [
-            column for column in [
-                "machine",
-                "current_job",
-                "next_job",
-                "status",
-                "created_at",
-            ]
-            if column in records.columns
-        ]
-
         st.dataframe(
-            records[columns],
+            records,
             use_container_width=True,
             hide_index=True,
         )
-
     else:
         st.info("No analytics data is available yet.")
 
@@ -1074,12 +1078,10 @@ def settings_page():
     )
 
     st.markdown("### Account")
-
     st.write("Signed in as:", st.session_state.username)
     st.write("Role:", st.session_state.role)
 
     st.divider()
-
     st.markdown("### Application")
 
     st.write("Application: ChangeoverX")
@@ -1088,7 +1090,6 @@ def settings_page():
     st.write("Checklist status:", CHECKLIST_STATUS)
 
     st.divider()
-
     st.markdown("### Database connection")
 
     stats = get_database_stats()
