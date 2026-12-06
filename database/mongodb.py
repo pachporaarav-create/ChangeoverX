@@ -1,14 +1,35 @@
 
+
 import os
-from dotenv import load_dotenv
+import streamlit as st
 from pymongo import MongoClient
+from dotenv import load_dotenv
 
 load_dotenv()
 
 MONGODB_URI = os.getenv("MONGODB_URI")
 
-client = MongoClient(MONGODB_URI)
-db = client["changeoverx_db"]
+# Read MongoDB credentials from Streamlit Cloud Secrets if needed
+if not MONGODB_URI:
+    try:
+        MONGODB_URI = st.secrets.get("MONGODB_URI")
+    except Exception:
+        MONGODB_URI = None
+
+
+@st.cache_resource
+def get_mongo_client():
+    if not MONGODB_URI:
+        raise RuntimeError("MONGODB_URI is not configured.")
+
+    return MongoClient(
+        MONGODB_URI,
+        serverSelectionTimeoutMS=5000,
+        connectTimeoutMS=5000,
+        maxPoolSize=20
+    )
+
 
 def get_database():
-    return db
+    client = get_mongo_client()
+    return client["changeoverx_db"]
