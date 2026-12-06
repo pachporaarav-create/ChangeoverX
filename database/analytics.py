@@ -1,10 +1,9 @@
 
-
 from database.mongodb import get_database
 
 
 def get_performance_analytics() -> dict:
-    """Calculate ChangeoverX operational performance metrics."""
+    """Calculate ChangeoverX analytics without loading all records into memory."""
 
     try:
         db = get_database()
@@ -14,20 +13,29 @@ def get_performance_analytics() -> dict:
                 "Database connection could not be established."
             )
 
-        setup_records = list(db["setup_records"].find({}))
-        verification_logs = list(db["verification_logs"].find({}))
+        setup_collection = db["setup_records"]
+        verification_collection = db["verification_logs"]
 
-        # Total records and verification attempts
-        total_setup_records = len(setup_records)
-        total_verifications = len(verification_logs)
+        # Count records directly in MongoDB
+        total_setup_records = setup_collection.count_documents({})
+        total_verifications = verification_collection.count_documents({})
 
-        # Verification analytics
+        # Process verification records using a lightweight cursor
         valid_verification_count = 0
         successful_matches = 0
         total_mismatches = 0
         machine_mismatch_counts = {}
 
-        for log in verification_logs:
+        verification_cursor = verification_collection.find(
+            {},
+            {
+                "_id": 0,
+                "is_match": 1,
+                "machine_id": 1
+            }
+        ).batch_size(500)
+
+        for log in verification_cursor:
             is_match = log.get("is_match")
             machine_id = log.get("machine_id", "Unknown")
 
@@ -46,16 +54,25 @@ def get_performance_analytics() -> dict:
 
         if valid_verification_count > 0:
             verification_match_rate = round(
-                successful_matches / valid_verification_count * 100, 2
+                successful_matches / valid_verification_count * 100,
+                2
             )
 
-        # Checklist completion analytics
+        # Process checklist records without loading entire documents
         total_checklist_items = 0
         completed_checklist_items = 0
-        checklist_calculable = bool(setup_records)
+        checklist_calculable = total_setup_records > 0
+
+        setup_cursor = setup_collection.find(
+            {},
+            {
+                "_id": 0,
+                "checklist": 1
+            }
+        ).batch_size(500)
 
         if checklist_calculable:
-            for record in setup_records:
+            for record in setup_cursor:
                 checklist = record.get("checklist")
 
                 if not isinstance(checklist, list) or not checklist:
@@ -69,13 +86,14 @@ def get_performance_analytics() -> dict:
 
                     status_found = False
 
-                    for key in ["completed", "checked", "verified"]:
+                    for key in ("completed", "checked", "verified"):
                         if key in item and isinstance(item[key], bool):
                             status_found = True
                             total_checklist_items += 1
 
                             if item[key]:
                                 completed_checklist_items += 1
+
                             break
 
                     if not status_found:
@@ -90,11 +108,13 @@ def get_performance_analytics() -> dict:
                 completed_checklist_items / total_checklist_items * 100,
                 2
             )
+
             checklist_note = (
                 "Checklist completion rate calculated successfully."
             )
         else:
             checklist_completion_rate = None
+
             checklist_note = (
                 "Checklist completion rate is unavailable because stored "
                 "records do not contain valid completion status for every item."
@@ -120,7 +140,7 @@ def get_performance_analytics() -> dict:
 
 
 def get_demo_summary() -> dict:
-    """Get live MongoDB collection counts."""
+    """Get MongoDB collection counts."""
 
     try:
         db = get_database()
